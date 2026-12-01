@@ -83,7 +83,7 @@ python-magic = "^0.4.27"
 [tool.poetry.group.dev.dependencies]
 pytest = "^9.2.0"
 ruff = "^0.17.6"
-pre-commit = "^4.6.2"
+pre-commit = "^4.7.0"
 mypy = "^2.4.1"
 pytest-cov = "^7.1.0"
 pytest-asyncio = "1.4.0"
