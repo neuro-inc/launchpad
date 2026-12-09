@@ -28,6 +28,45 @@ jobs:
         id: npm-cache
       - name: Test the frontend container launcher
         run: node --test deploy/*.test.mjs
+      - name: Verify registry metadata and package bytes already in the npm cache
+        env:
+          FONTAWESOME_NPM_AUTH_TOKEN: ${{ secrets.FONTAWESOME_NPM_AUTH_TOKEN }}
+        run: |
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import { execFileSync } from 'node:child_process';
+          import { readFileSync, realpathSync, writeFileSync } from 'node:fs';
+          import { createRequire } from 'node:module';
+          import { join } from 'node:path';
+
+          const requireFromNpm = createRequire(realpathSync(execFileSync('which', ['npm'], { encoding: 'utf8' }).trim()));
+          const pacote = requireFromNpm('pacote');
+          const cacache = requireFromNpm('cacache');
+          const cache = join(execFileSync('npm', ['config', 'get', 'cache'], { encoding: 'utf8' }).trim(), '_cacache');
+          const registry = 'https://npm.fontawesome.com/';
+          const lock = JSON.parse(readFileSync('package-lock.json', 'utf8'));
+          for (const [path, pkg] of Object.entries(lock.packages)) {
+            if (!path.startsWith('node_modules/@fortawesome/') || pkg.resolved) continue;
+            const name = path.slice('node_modules/'.length);
+            const manifest = await pacote.manifest(`${name}@${pkg.version}`, {
+              cache, registry, offline: true, preferOffline: true,
+              '//npm.fontawesome.com/:_authToken': process.env.FONTAWESOME_NPM_AUTH_TOKEN,
+            });
+            assert.equal(manifest.name, name);
+            assert.equal(manifest.version, pkg.version);
+            const { tarball, integrity } = manifest.dist;
+            const url = new URL(tarball);
+            assert.equal(url.origin, new URL(registry).origin);
+            assert.equal(url.pathname, `/${name}/-/${name.split('/')[1]}-${pkg.version}.tgz`);
+            assert.equal(url.href, `${registry}${url.pathname.slice(1)}`);
+            assert.match(integrity, /^sha512-[A-Za-z0-9+/]+={0,2}$/);
+            const data = await cacache.get.byDigest(cache, integrity);
+            console.log(JSON.stringify({ name, version: pkg.version, resolved: tarball, integrity, bytes: data.length }));
+            pkg.resolved = tarball;
+            pkg.integrity = integrity;
+          }
+          writeFileSync('package-lock.json', `${JSON.stringify(lock, null, 2)}\n`);
+          JS
       - name: Install frontend dependencies
         id: install
         run: npm ci --prefer-offline --logs-dir "$RUNNER_TEMP/launchpad-npm-logs"
