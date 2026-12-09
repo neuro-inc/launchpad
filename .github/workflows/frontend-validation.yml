@@ -29,9 +29,34 @@ jobs:
       - name: Test the frontend container launcher
         run: node --test deploy/*.test.mjs
       - name: Install frontend dependencies
-        run: npm ci --prefer-offline
+        id: install
+        run: npm ci --prefer-offline --logs-dir "$RUNNER_TEMP/launchpad-npm-logs"
         env:
           FONTAWESOME_NPM_AUTH_TOKEN: ${{ secrets.FONTAWESOME_NPM_AUTH_TOKEN }}
+      - name: Diagnose the restored npm cache
+        if: failure() && steps.install.outcome == 'failure'
+        run: |
+          node --input-type=module <<'JS'
+          import { execFileSync } from 'node:child_process';
+          import { readFileSync, readdirSync } from 'node:fs';
+          import { join } from 'node:path';
+
+          const registryPath = /https:\/\/npm\.fontawesome\.com\/[\w@.%/-]+/;
+          const logs = join(process.env.RUNNER_TEMP, 'launchpad-npm-logs');
+          for (const file of readdirSync(logs)) {
+            for (const line of readFileSync(join(logs, file), 'utf8').split('\n')) {
+              const match = line.match(registryPath);
+              if (!match || !line.includes('http fetch')) continue;
+              console.log(match[0], line.match(/\b(?:GET|POST|HEAD) \d{3}\b/)?.[0], line.match(/\(cache [a-z]+\)$/)?.[0]);
+            }
+          }
+          const keys = execFileSync('npm', ['cache', 'ls'], { encoding: 'utf8' });
+          console.log('Restored Font Awesome cache keys:');
+          for (const key of keys.split('\n')) {
+            const match = key.match(registryPath);
+            if (match) console.log(match[0]);
+          }
+          JS
       - uses: actions/cache/save@v6
         if: steps.npm-cache.outputs.cache-hit != 'true'
         with:
