@@ -1,0 +1,31 @@
+name: Restore the frontend npm cache
+description: Restore npm downloads across frontend lockfile changes
+outputs:
+  path:
+    description: Absolute npm cache directory
+    value: ${{ steps.cache.outputs.path }}
+  cache-hit:
+    description: Whether the exact lockfile key was restored
+    value: ${{ steps.restore.outputs.cache-hit }}
+  key:
+    description: Cache key for the current lockfile
+    value: ${{ steps.restore.outputs.cache-primary-key }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v7
+      with:
+        node-version-file: frontend/.nvmrc
+        package-manager-cache: false
+    - id: cache
+      shell: bash
+      run: |
+        # Match setup-node's key prefix and absolute path to reuse its existing caches.
+        printf 'prefix=node-cache-%s-%s-npm-\n' "$RUNNER_OS" "$(node -p 'process.arch')" >> "$GITHUB_OUTPUT"
+        printf 'path=%s\n' "$(npm config get cache)" >> "$GITHUB_OUTPUT"
+    - uses: actions/cache/restore@v6
+      id: restore
+      with:
+        path: ${{ steps.cache.outputs.path }}
+        key: ${{ steps.cache.outputs.prefix }}${{ hashFiles('frontend/package-lock.json') }}
+        restore-keys: ${{ steps.cache.outputs.prefix }}
