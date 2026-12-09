@@ -60,8 +60,8 @@ async def get_installed_apps_from_outputs(
         logger.error(f"Failed to fetch outputs for {launchpad_app_id}: {e}")
         raise CleanupError("Failed to fetch Launchpad app outputs") from e
 
-    installed_apps = outputs.get("installed_apps", {})
-    app_list = installed_apps.get("app_list", [])
+    installed_apps = outputs.get("installed_apps") or {}
+    app_list = installed_apps.get("app_list") or []
 
     logger.info(f"Found {len(app_list)} apps in outputs")
     for app in app_list:
