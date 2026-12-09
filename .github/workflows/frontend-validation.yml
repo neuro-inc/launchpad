@@ -24,17 +24,19 @@ jobs:
         run: |
           echo "::error::Private frontend dependencies require a maintainer branch in this repository. Create a replacement PR from that branch."
           exit 1
-      - uses: actions/setup-node@v7
-        with:
-          node-version-file: frontend/.nvmrc
-          cache: npm
-          cache-dependency-path: frontend/package-lock.json
+      - uses: ./.github/actions/restore-frontend-npm-cache
+        id: npm-cache
       - name: Test the frontend container launcher
         run: node --test deploy/*.test.mjs
       - name: Install frontend dependencies
-        run: npm ci
+        run: npm ci --prefer-offline
         env:
           FONTAWESOME_NPM_AUTH_TOKEN: ${{ secrets.FONTAWESOME_NPM_AUTH_TOKEN }}
+      - uses: actions/cache/save@v6
+        if: steps.npm-cache.outputs.cache-hit != 'true'
+        with:
+          path: ${{ steps.npm-cache.outputs.path }}
+          key: ${{ steps.npm-cache.outputs.key }}
       - name: Run frontend linting
         run: npm run lint
         env:

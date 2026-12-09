@@ -243,6 +243,12 @@ jobs:
           labels: org.opencontainers.image.revision=${{ github.sha }}
           cache-from: type=gha,scope=launchpad-backend
           cache-to: type=gha,scope=launchpad-backend,mode=max
+      - uses: ./.github/actions/restore-frontend-npm-cache
+        id: npm-cache
+      - name: Ensure the npm download cache context exists
+        env:
+          NPM_CACHE_PATH: ${{ steps.npm-cache.outputs.path }}
+        run: mkdir -p "$NPM_CACHE_PATH/_cacache"
       - name: Build frontend
         id: frontend
         uses: docker/build-push-action@v7
@@ -255,6 +261,7 @@ jobs:
           push: true
           pull: true
           build-args: COMMIT_SHA=${{ github.sha }}
+          build-contexts: npm-cache=${{ steps.npm-cache.outputs.path }}/_cacache
           labels: org.opencontainers.image.revision=${{ github.sha }}
           secret-files: npmrc=frontend/.npmrc
           secret-envs: npm_token=FONTAWESOME_NPM_AUTH_TOKEN
