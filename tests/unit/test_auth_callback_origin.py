@@ -1,6 +1,6 @@
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -85,3 +85,37 @@ async def test_post_callback_sets_cookie_on_valid_request(
     called_args = oauth.set_auth_cookie.call_args[0]
     assert called_args[1] == "mytoken"
     assert resp.status_code == 200
+
+
+@pytest.mark.parametrize(
+    "reason,expected_status",
+    [
+        ("invalid_origin", 403),
+        ("missing_bearer", 401),
+        ("invalid_token", 401),
+        ("invalid_audience", 401),
+    ],
+)
+async def test_post_rejections_hide_request_data(
+    reason: str, expected_status: int, caplog: pytest.LogCaptureFixture
+) -> None:
+    headers = {"referer": "https://other.test/auth/callback?code=private-code"}
+    if reason != "invalid_origin":
+        headers["origin"] = "https://example.com"
+    if reason != "missing_bearer":
+        headers["Authorization"] = "Bearer private-token"
+    request = make_request("POST", headers, "test-client")
+    decode = AsyncMock(
+        return_value={"azp": "private-client", "aud": "private-audience"}
+    )
+    if reason == "invalid_token":
+        decode.side_effect = Unauthorized()
+    with (
+        patch("launchpad.auth.api.token_from_string", decode),
+        pytest.raises((Unauthorized, Forbidden)) as denied,
+    ):
+        await callback(request, MagicMock())  # type: ignore[arg-type]
+    assert denied.value.status_code == expected_status
+    assert caplog.text.count("login_failed") == 1
+    assert f"stage=post_callback reason={reason}" in caplog.text
+    assert "private-" not in caplog.text

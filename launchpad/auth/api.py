@@ -1,5 +1,6 @@
 import logging
 import re
+from html import escape
 from typing import Any, Mapping
 from urllib.parse import urlparse, urlsplit, urlunsplit
 
@@ -7,6 +8,7 @@ import aiohttp
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 from starlette.responses import (
+    HTMLResponse,
     JSONResponse,
     PlainTextResponse,
     RedirectResponse,
@@ -32,11 +34,14 @@ from launchpad.auth.dependencies import (
     resolve_app_for_authorization,
     token_from_string,
 )
-from launchpad.auth.oauth import DepOauth, OauthError
+from launchpad.auth.login_monitor import login_failed
+from launchpad.auth.oauth import DepOauth, OauthError, StaticLogin
 from launchpad.auth.static_hostname import DepStaticHostnameAuth
 from launchpad.auth.static_hostname_api import (
     begin_static_hostname_login,
+    finish_static_hostname_login,
     handle_static_hostname_handoff,
+    validate_static_login,
 )
 from launchpad.errors import Forbidden, Unauthorized
 from launchpad.hostnames import canonical_authority
@@ -120,9 +125,7 @@ def _validate_origin(request: Request) -> None:
     referer_valid = referer and urlparse(referer).hostname == expected_host
 
     if not (origin_valid or referer_valid):
-        logger.warning(
-            f"CSRF check failed: origin={origin}, referer={referer}, expected={expected_host}"
-        )
+        login_failed("post_callback", "invalid_origin")
         raise Forbidden("Invalid request origin")
 
 
@@ -142,9 +145,7 @@ async def _validate_token_audience(
     azp = decoded.get("azp")
 
     if not (azp == expected_client or expected_client in aud):
-        logger.warning(
-            f"Audience mismatch: expected={expected_client}, aud={aud}, azp={azp}"
-        )
+        login_failed("post_callback", "invalid_audience")
         raise Unauthorized("Invalid token audience")
 
 
@@ -295,9 +296,15 @@ async def view_post_authorize(
             is_cross_domain=is_cross_domain,
         )
     except Unauthorized:
-        logger.info(
-            "no access token present or unable to decode. redirecting to keycloak"
-        )
+        # ForwardAuth uses GET even when the original request carried a body.
+        method = request.headers.get("x-forwarded-method", "GET")
+        mode = request.headers.get("sec-fetch-mode", "navigate")
+        if method != "GET" or mode != "navigate":
+            return JSONResponse(
+                {"detail": {"message": "Sign in to continue."}},
+                status_code=401,
+                headers=AUTH_REDIRECT_HEADERS,
+            )
         if not is_cross_domain:
             return oauth.redirect(original_redirect_uri=app_url)
         return await begin_static_hostname_login(
@@ -341,60 +348,108 @@ async def view_post_authorize(
     )
 
 
-@auth_router.api_route("/callback", methods=["GET", "POST"], status_code=200)
-async def callback(request: Request, oauth: DepOauth) -> Response:
-    """
-    GET: Standard OAuth callback from Keycloak (after PKCE redirect).
-        - Keycloak redirects here with ?code=...&state=...
-        - oauth.callback() exchanges code for token, validates state, sets cookie
+def _sign_in_error(request: Request, status: int = 403) -> Response:
+    message = "Sign-in failed. Open the application again to start a new sign-in."
+    if "text/html" in request.headers.get("accept", ""):
+        domain = request.app.config.apolo.web_app_domain
+        host = escape(urlparse(domain).hostname or domain)
+        return HTMLResponse(
+            f"<title>Sign-in failed</title><p>{message}</p>"
+            f'<a href="https://{host}/">Open Launchpad</a>',
+            status_code=status,
+            headers=AUTH_REDIRECT_HEADERS,
+        )
+    return JSONResponse(
+        {"detail": {"message": message}},
+        status_code=status,
+        headers=AUTH_REDIRECT_HEADERS,
+    )
 
-    POST: Set cookie from existing Bearer token (called by frontend after PKCE login).
-        - Frontend already has token from NextAuth PKCE flow
-        - Validates token, checks audience, sets secure cookie for Traefik ForwardAuth
-    """
 
-    # --- GET: Standard OAuth callback ---
-    if request.method == "GET":
-        try:
-            response: Response = await oauth.callback(request)
-            response.headers.update(AUTH_REDIRECT_HEADERS)
-            return response
-        except OauthError as e:
-            raise Forbidden(str(e))
+@auth_router.get("/static-hostname/finish", include_in_schema=False)
+async def expired_static_login(request: Request) -> Response:
+    # An older replica can still send a browser here during a rolling upgrade.
+    login_failed("finish", "legacy_redirect")
+    return _sign_in_error(request)
 
-    # --- POST: Set cookie from Bearer token ---
-    if request.method == "POST":
-        # CSRF protection
-        _validate_origin(request)
 
-        # Extract and validate token (require Authorization header)
-        access_token = _extract_bearer_token(request.headers.get("Authorization"))
-        if not access_token:
-            raise Unauthorized("Missing or invalid Authorization header")
-
-        try:
-            decoded = await token_from_string(
-                http=request.app.http,
-                keycloak_config=request.app.config.keycloak,
-                access_token=access_token,
+@auth_router.get("/callback")
+async def get_callback(
+    request: Request,
+    oauth: DepOauth,
+    app_service: DepAppService,
+    static_hostname_auth: DepStaticHostnameAuth,
+) -> Response:
+    response: Response
+    try:
+        destination, access_token = await oauth.callback(request)
+        if isinstance(destination, StaticLogin):
+            response = await finish_static_hostname_login(
+                request,
+                destination.login,
+                app_service,
+                static_hostname_auth,
+                access_token,
             )
-        except Unauthorized:
-            raise
-        except Exception as e:
-            logger.error(f"Token validation error in /callback POST: {e}")
-            raise Unauthorized("Invalid or expired token")
-
-        # Audience check
-        await _validate_token_audience(decoded, request.app.config.keycloak)
-
-        # Set secure cookie
-        response = Response("OK", status_code=200)
-
-        # Ensure oauth.set_auth_cookie() sets Secure, HttpOnly, SameSite=Lax
+        else:
+            response = RedirectResponse(destination, headers=AUTH_REDIRECT_HEADERS)
+    except OauthError as error:
+        login_failed("callback", error.reason, status=error.status)
+        if error.retry_login is not None:
+            try:
+                await validate_static_login(
+                    error.retry_login, app_service, static_hostname_auth
+                )
+            except HTTPException as denied:
+                return _sign_in_error(request, denied.status_code)
+            logger.info("login_retry stage=callback reason=missing_verifier")
+            return oauth.redirect_static(error.retry_login, retry=True)
+        response = _sign_in_error(request)
+    except HTTPException as denied:
+        login_failed("finish", "login_denied", status=denied.status_code)
+        response = _sign_in_error(request, denied.status_code)
+    else:
         oauth.set_auth_cookie(response, access_token)
-        return response
+        logger.info("login_succeeded stage=callback")
+    oauth.clear_verifier(request, response)
+    return response
 
-    raise HTTPException(status_code=405, detail="Method not allowed")
+
+@auth_router.post("/callback")
+async def callback(request: Request, oauth: DepOauth) -> Response:
+    """Set the session cookie after the frontend completes its PKCE exchange."""
+    # CSRF protection
+    _validate_origin(request)
+
+    # Extract and validate token (require Authorization header)
+    access_token = _extract_bearer_token(request.headers.get("Authorization"))
+    if not access_token:
+        login_failed("post_callback", "missing_bearer")
+        raise Unauthorized("Missing or invalid Authorization header")
+
+    try:
+        decoded = await token_from_string(
+            http=request.app.http,
+            keycloak_config=request.app.config.keycloak,
+            access_token=access_token,
+        )
+    except Unauthorized:
+        login_failed("post_callback", "invalid_token")
+        raise
+    except Exception:
+        login_failed("post_callback", "token_validation_error")
+        raise Unauthorized("Invalid or expired token")
+
+    # Audience check
+    await _validate_token_audience(decoded, request.app.config.keycloak)
+
+    # Set secure cookie
+    response = Response("OK", status_code=200)
+
+    # Ensure oauth.set_auth_cookie() sets Secure, HttpOnly, SameSite=Lax
+    oauth.set_auth_cookie(response, access_token)
+    logger.info("login_succeeded stage=post_callback")
+    return response
 
 
 @auth_router.post("/logout", status_code=200)
@@ -410,5 +465,16 @@ async def logout(
         if isinstance(email, str) and email:
             await static_hostname_auth.revoke_user(email)
     response = Response(status_code=200)
-    oauth.logout(response)
+    receipts = {
+        key: value
+        for key, value in request.cookies.items()
+        if re.fullmatch(
+            rf"{static_hostname_auth.logout_cookie_prefix}[0-9a-f]{{32}}", key
+        )
+    }
+    if receipts:
+        await static_hostname_auth.revoke_logins(list(receipts.values()))
+        for key in receipts:
+            response.delete_cookie(key, secure=True, httponly=True, path="/")
+    oauth.logout(request, response)
     return response

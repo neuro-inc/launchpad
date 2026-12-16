@@ -42,14 +42,11 @@ sequenceDiagram
     Browser->>Launchpad: GET /auth/callback
     Launchpad->>Identity: Exchange code with PKCE
     Identity-->>Launchpad: Access token
-    Launchpad-->>Browser: Set cluster token cookie and redirect to /auth/static-hostname/finish?login=...
-
-    Browser->>Launchpad: GET /auth/static-hostname/finish?login=...
     Launchpad->>Database: Read pending login
     Launchpad->>Registry: Revalidate hostname binding and App ID
     Note over Launchpad: Validate token, expiry, and App owner/sharing permissions
     Launchpad->>Database: Store token server-side and hash of single-use grant
-    Launchpad-->>Browser: Redirect to static hostname /_apolo/launchpad/{id}/handoff?grant=...
+    Launchpad-->>Browser: Set cluster token cookie and redirect to /_apolo/launchpad/{id}/handoff?grant=...&attempt=...
 
     Browser->>Proxy: GET handoff URL with nonce cookie
     Proxy->>Launchpad: GET /auth/authorize (forwarded callback URI and nonce)
@@ -85,6 +82,25 @@ port is omitted. Non-default ports remain part of App URLs and session bindings.
 Noncanonical browser origins redirect to the canonical origin before any nonce
 cookie is set, preserving the request path and query. This keeps host-only cookies
 on the same origin used by the handoff callback.
+Only unauthenticated GET navigations start sign-in. Launchpad assumes navigation when the browser omits `Sec-Fetch-Mode`.
+Other unauthenticated requests receive HTTP 401 without a redirect or login cookie.
+
+Each static hostname sign-in has a separate host-only PKCE verifier cookie and a separate host-only nonce cookie.
+The verifier cookie name includes a digest of the random OAuth state and its destination.
+The callback removes only the matching verifier. Static hostname verifiers expire after five minutes.
+If the verifier is missing, Launchpad discards the code and checks the pending login and App binding again.
+For a valid pending login, Launchpad requests fresh authentication with a new verifier and state.
+Each redirect chain permits one retry. Reloading the original callback can start another chain until the login expires or succeeds.
+A second missing verifier ends that attempt. Direct sign-ins allow 30 minutes to match the Keycloak login window.
+The callback uses the token from its own exchange to issue the grant before it sets the shared cluster cookie.
+The handoff uses the `attempt` parameter to select the nonce cookie for that login.
+The API sets a host-only logout cookie for each issued grant. It expires with the access token.
+Logout revokes the browser's grants and sessions even if another sign-in replaced the cluster token.
+This check uses the login digest and does not revoke other browsers for the previous account.
+A late handoff cannot replace an active session for a different account on the same hostname.
+
+Grant redemption still checks the nonce, hostname, App ID, and expiry in PostgreSQL.
+
 Pending logins and their nonce cookies share a five-minute lifetime; grants expire
 after at most one minute. PostgreSQL stores hashes of
 login, nonce, grant, and session values, plus the server-side access token. Only the
@@ -102,7 +118,7 @@ For deployment requirements and regression checks, see the [operations guide](..
 ## Implementation boundaries
 
 - [Static hostname HTTP routes](../../launchpad/auth/static_hostname_api.py) own the
-  start and finish endpoints, handoff handling, redirects, and host-only cookies.
+  start endpoint, grant issuance, handoff handling, redirects, and host-only cookies.
 - [Static hostname authentication service](../../launchpad/auth/static_hostname.py)
   owns persisted login, grant, session, and revocation operations.
 - [Shared authentication dependencies](../../launchpad/auth/dependencies.py) own
