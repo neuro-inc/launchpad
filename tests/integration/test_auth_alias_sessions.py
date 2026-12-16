@@ -170,10 +170,15 @@ async def test_logout_revokes_all_user_grants_and_alias_sessions(
 
 
 @pytest.mark.parametrize("trailing_dot", [False, True])
+@pytest.mark.parametrize(
+    "other_account,reverse", [(False, False), (True, True), (True, False)]
+)
 async def test_cross_domain_login_cookie_flow_and_logout(
     service: StaticHostnameAuthService,
     mock_config_auth: Config,
     trailing_dot: bool,
+    other_account: bool,
+    reverse: bool,
 ) -> None:
     alias = "silverfin-dev.apps.apolo.us"
     central = "launchpad.apps.imdc.org.apolo.us"
@@ -188,7 +193,7 @@ async def test_cross_domain_login_cookie_flow_and_logout(
         app_name="silverfin",
         launchpad_app_name="silverfin",
         is_internal=False,
-        is_shared=False,
+        is_shared=other_account,
         user_id="owner@example.test",
         url=None,
         template_name="service-deployment",
@@ -221,15 +226,32 @@ async def test_cross_domain_login_cookie_flow_and_logout(
         "email": "owner@example.test",
         "exp": (datetime.now(UTC) + timedelta(hours=1)).timestamp(),
     }
+    first_identity = (
+        {**decoded, "email": "other@example.test"} if other_account else decoded
+    )
+    unrelated_login, unrelated_nonce = await service.begin(alias, installed.app_id)
+    unrelated_grant = await service.issue(
+        unrelated_login,
+        "unrelated",
+        datetime.now(UTC) + timedelta(hours=1),
+        "other@example.test",
+    )
+    unrelated_session = await service.redeem(
+        unrelated_grant, unrelated_nonce, alias, installed.app_id
+    )
     with (
-        patch.object(oauth, "_fetch_token", new=AsyncMock(return_value="server-token")),
+        patch.object(
+            oauth,
+            "_fetch_token",
+            new=AsyncMock(side_effect=["server-token-a", "server-token-b"]),
+        ),
         patch(
             "launchpad.auth.dependencies.token_from_string",
             new=AsyncMock(return_value=decoded),
         ),
         patch(
             "launchpad.auth.static_hostname_api.token_from_string",
-            new=AsyncMock(return_value=decoded),
+            new=AsyncMock(side_effect=[first_identity, decoded]),
         ),
         TestClient(app, base_url=f"https://{alias}", follow_redirects=False) as browser,
     ):
@@ -240,28 +262,72 @@ async def test_cross_domain_login_cookie_flow_and_logout(
             first = browser.get(first.headers["location"])
         assert first.status_code == 307
         assert "Domain=" not in first.headers["set-cookie"]
-        start = browser.get(first.headers["location"])
-        assert service.nonce_cookie not in start.request.headers.get("cookie", "")
-        params = parse_qs(urlsplit(start.headers["location"]).query)
-        assert params["redirect_uri"] == [f"https://{central}/auth/callback"]
-        callback = browser.get(
-            f"https://{central}/auth/callback?"
-            + urlencode({"code": "code", "state": params["state"][0]})
+        second = browser.get(f"https://{alias}/")
+        starts = [browser.get(login.headers["location"]) for login in (first, second)]
+        handoffs = []
+        for index, start in enumerate(reversed(starts)):
+            assert "Max-Age=300" in start.headers["set-cookie"]
+            assert service.nonce_cookie not in start.request.headers.get("cookie", "")
+            params = parse_qs(urlsplit(start.headers["location"]).query)
+            assert params["redirect_uri"] == [f"https://{central}/auth/callback"]
+            if index == 0 and not other_account:
+                # Simulate a lost verifier while the other sign-in is pending.
+                verifier = next(iter(start.cookies.jar))
+                assert verifier.name.startswith("__Host-")
+                assert verifier.domain_specified is False and verifier.path == "/"
+                browser.cookies.jar.clear(verifier.domain, verifier.path, verifier.name)
+                original = params
+                retry = browser.get(
+                    f"https://{central}/auth/callback",
+                    params={"code": "discard", "state": original["state"][0]},
+                )
+                assert retry.status_code == 307
+                params = parse_qs(urlsplit(retry.headers["location"]).query)
+                assert params["prompt"] == ["login"]
+                assert params["state"] != original["state"]
+                assert params["code_challenge"] != original["code_challenge"]
+                assert "discard" not in retry.headers["location"]
+            callback = browser.get(
+                f"https://{central}/auth/callback?"
+                + urlencode({"code": "code", "state": params["state"][0]})
+            )
+            assert callback.status_code == 307
+            assert "server-token" not in callback.headers["location"]
+            handoffs.append(callback.headers["location"])
+        attempts = list(
+            zip(handoffs, ["server-token-a", "server-token-b"], strict=True)
         )
-        assert callback.status_code == 307
-        finish = browser.get(callback.headers["location"])
-        assert finish.status_code == 307
-        assert "server-token" not in finish.headers["location"]
-        redemption = browser.get(finish.headers["location"])
-        assert redemption.status_code == 307
-        assert "Domain=" not in redemption.headers.get_list("set-cookie")[0]
-        authorized = browser.get(redemption.headers["location"])
+        if reverse:
+            attempts.reverse()
+        sessions: list[str] = []
+        for handoff, expected_token in attempts:
+            redemption = browser.get(handoff)
+            if other_account and sessions:
+                assert redemption.status_code == 403
+                assert "set-cookie" not in redemption.headers
+                break
+            assert redemption.status_code == 307
+            assert "Domain=" not in redemption.headers.get_list("set-cookie")[0]
+            session = redemption.cookies[service.session_cookie]
+            sessions.append(session)
+            assert (
+                await service.get_token(session, alias, installed.app_id)
+                == expected_token
+            )
+        authorized = browser.get(f"https://{alias}/")
         assert authorized.status_code == 200
         assert service.session_cookie in authorized.request.headers["cookie"]
         assert "server-token" not in authorized.request.headers["cookie"]
-        assert browser.get(finish.headers["location"]).status_code == 403
+        assert browser.get(attempts[0][0]).status_code == 403
         logout = browser.post(f"https://{central}/auth/logout")
         assert logout.status_code == 200
+        for session in sessions:
+            assert await service.get_token(session, alias, installed.app_id) is None
+        assert (
+            await service.get_token(unrelated_session, alias, installed.app_id)
+            == "unrelated"
+        )
+        assert browser.get(attempts[1][0]).status_code == 403
         assert browser.get(f"https://{alias}/").status_code == 307
         apps.resolve_app_for_authorization.return_value = None
         assert browser.get(f"https://{alias}/").status_code == 403
