@@ -9,8 +9,8 @@ from starlette.responses import RedirectResponse
 
 from launchpad.apps.service import AppService
 from launchpad.auth import HEADER_X_FORWARDED_HOST, HEADER_X_FORWARDED_URI
-from launchpad.auth.api import view_post_authorize
-from launchpad.auth.oauth import Oauth
+from launchpad.auth.api import get_callback, view_post_authorize
+from launchpad.auth.oauth import Oauth, OauthError
 from launchpad.auth.static_hostname import StaticHostnameAuthService
 from launchpad.auth.static_hostname_api import (
     finish_static_hostname_login,
@@ -65,6 +65,43 @@ def oauth() -> MagicMock:
         "https://keycloak.example/auth"
     )
     return oauth
+
+
+@pytest.mark.parametrize(
+    "method,mode",
+    [
+        ("POST", "navigate"),
+        ("POST", ""),
+        ("PUT", "cors"),
+        ("HEAD", ""),
+        ("GET", "cors"),
+        ("GET", "no-cors"),
+        ("GET", "same-origin"),
+    ],
+)
+@pytest.mark.parametrize("cross_domain", [True, False])
+async def test_unauthenticated_background_requests_do_not_start_login(
+    mock_request: MagicMock,
+    app_service: MagicMock,
+    static_hostname_auth: MagicMock,
+    oauth: MagicMock,
+    method: str,
+    mode: str,
+    cross_domain: bool,
+) -> None:
+    mock_request.headers["x-forwarded-method"] = method
+    if mode:
+        mock_request.headers["sec-fetch-mode"] = mode
+    oauth.covers_hostname.return_value = not cross_domain
+    oauth.get_token_from_cookie.return_value = None
+    response = await view_post_authorize(
+        mock_request, app_service, oauth, static_hostname_auth
+    )
+    assert response.status_code == 401
+    assert "location" not in response.headers and "set-cookie" not in response.headers
+    assert response.headers["cache-control"] == "no-store"
+    static_hostname_auth.begin.assert_not_awaited()
+    oauth.redirect.assert_not_called()
 
 
 async def test_alias_login_starts_on_launchpad_origin_with_host_only_nonce(
@@ -175,6 +212,7 @@ async def test_alias_session_enforces_existing_owner_permissions(
     email: str,
     allowed: bool,
 ) -> None:
+    mock_request.headers["x-forwarded-method"] = "POST"
     mock_request.cookies[static_hostname_auth.session_cookie] = "opaque-session"
     static_hostname_auth.get_token.return_value = "server-side-token"
     with patch(
@@ -192,6 +230,30 @@ async def test_alias_session_enforces_existing_owner_permissions(
                     mock_request, app_service, oauth, static_hostname_auth
                 )
     static_hostname_auth.begin.assert_not_awaited()
+
+
+@pytest.mark.parametrize("expired", [True, False])
+async def test_missing_verifier_cannot_restart_expired_or_moved_login(
+    mock_request: MagicMock,
+    app_service: MagicMock,
+    static_hostname_auth: MagicMock,
+    oauth: MagicMock,
+    expired: bool,
+) -> None:
+    oauth.callback.side_effect = OauthError("missing_verifier", retry_login="login")
+    if expired:
+        static_hostname_auth.read_login.side_effect = Forbidden()
+    else:
+        static_hostname_auth.read_login.return_value = SimpleNamespace(
+            hostname="silverfin-dev.apps.apolo.us", app_id=uuid4()
+        )
+    response = await get_callback(
+        mock_request, oauth, app_service, static_hostname_auth
+    )
+    assert response.status_code == 403
+    assert "location" not in response.headers and "set-cookie" not in response.headers
+    oauth.redirect_static.assert_not_called()
+    oauth.set_auth_cookie.assert_not_called()
 
 
 async def test_start_static_hostname_login_uses_registered_oauth_callback(

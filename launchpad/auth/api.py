@@ -41,6 +41,7 @@ from launchpad.auth.static_hostname_api import (
     begin_static_hostname_login,
     finish_static_hostname_login,
     handle_static_hostname_handoff,
+    validate_static_login,
 )
 from launchpad.errors import Forbidden, Unauthorized
 from launchpad.hostnames import canonical_authority
@@ -295,9 +296,15 @@ async def view_post_authorize(
             is_cross_domain=is_cross_domain,
         )
     except Unauthorized:
-        logger.info(
-            "no access token present or unable to decode. redirecting to keycloak"
-        )
+        # ForwardAuth uses GET even when the original request carried a body.
+        method = request.headers.get("x-forwarded-method", "GET")
+        mode = request.headers.get("sec-fetch-mode", "navigate")
+        if method != "GET" or mode != "navigate":
+            return JSONResponse(
+                {"detail": {"message": "Sign in to continue."}},
+                status_code=401,
+                headers=AUTH_REDIRECT_HEADERS,
+            )
         if not is_cross_domain:
             return oauth.redirect(original_redirect_uri=app_url)
         return await begin_static_hostname_login(
@@ -388,6 +395,15 @@ async def get_callback(
             response = RedirectResponse(destination, headers=AUTH_REDIRECT_HEADERS)
     except OauthError as error:
         login_failed("callback", error.reason, status=error.status)
+        if error.retry_login is not None:
+            try:
+                await validate_static_login(
+                    error.retry_login, app_service, static_hostname_auth
+                )
+            except HTTPException as denied:
+                return _sign_in_error(request, denied.status_code)
+            logger.info("login_retry stage=callback reason=missing_verifier")
+            return oauth.redirect_static(error.retry_login, retry=True)
         response = _sign_in_error(request)
     except HTTPException as denied:
         login_failed("finish", "login_denied", status=denied.status_code)

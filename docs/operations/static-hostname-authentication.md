@@ -34,6 +34,10 @@ Search Launchpad API logs for `login_failed`. Group events by `stage` and `reaso
 - For `legacy_redirect`, check whether all replicas run the same version.
 - For `redemption_denied`, check grant expiry, replay, and hostname changes.
 
+After a missing verifier, look for `login_retry stage=callback` and a new Keycloak sign-in.
+A retry requires a valid pending static hostname login. Launchpad never reuses the original code.
+Unauthenticated background requests and POSTs receive HTTP 401. They do not start a sign-in.
+
 Compare `login_succeeded stage=callback` with `login_succeeded stage=handoff` for static hostname tests.
 Cluster-domain sign-ins do not use the handoff.
 Each API process emits an ERROR event named `login_failure_spike` after five failures within five minutes.

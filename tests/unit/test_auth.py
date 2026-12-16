@@ -217,6 +217,33 @@ async def test_oauth_callback_failure(
     mock_http_session.post.assert_not_called()
 
 
+async def test_static_retry_never_exchanges_a_code_without_its_verifier(
+    oauth_instance: Oauth,
+    mock_request: MagicMock,
+    mock_http_session: AsyncMock,
+) -> None:
+    start = oauth_instance.redirect_static("x" * 43)
+    mock_request.query_params = {
+        "code": "discard",
+        "state": URL(start.headers["location"]).query["state"],
+    }
+    with patch("launchpad.auth.api.validate_static_login", new=AsyncMock()) as validate:
+        retry = await get_callback(
+            mock_request, oauth_instance, MagicMock(), MagicMock()
+        )
+        assert retry.status_code == 307
+        mock_request.query_params["state"] = URL(retry.headers["location"]).query[
+            "state"
+        ]
+        failed = await get_callback(
+            mock_request, oauth_instance, MagicMock(), MagicMock()
+        )
+        assert failed.status_code == 403
+        assert "location" not in failed.headers
+        validate.assert_awaited_once()
+    mock_http_session.post.assert_not_called()
+
+
 async def test_browser_token_rejection(
     oauth_instance: Oauth,
     mock_request: MagicMock,

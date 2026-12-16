@@ -34,10 +34,13 @@ class StaticLogin(NamedTuple):
 
 
 class OauthError(Exception):
-    def __init__(self, reason: str, *, status: int | None = None) -> None:
+    def __init__(
+        self, reason: str, *, status: int | None = None, retry_login: str | None = None
+    ) -> None:
         super().__init__(reason)
         self.reason = reason
         self.status = status
+        self.retry_login = retry_login
 
 
 class Retry(Exception): ...
@@ -82,7 +85,8 @@ class Oauth:
     def _verifier_key(self, state: str) -> str:
         # Bind the cookie to the entire state, including the return URL.
         digest = hashlib.sha256(state.encode()).hexdigest()[:32]
-        return f"{self._cookie_code_verifier}-{digest}"
+        prefix = "__Host-" if ".static." in state else ""
+        return f"{prefix}{self._cookie_code_verifier}-{digest}"
 
     def redirect(
         self,
@@ -92,10 +96,12 @@ class Oauth:
         # Match accessCodeLifespanLogin in the Keycloak realm.
         return self._redirect(target, max_age=1800)
 
-    def redirect_static(self, login: str) -> RedirectResponse:
-        return self._redirect(f"static.{login}", max_age=LOGIN_TTL_SECONDS)
+    def redirect_static(self, login: str, *, retry: bool = False) -> RedirectResponse:
+        return self._redirect(f"static.{login}", max_age=LOGIN_TTL_SECONDS, retry=retry)
 
-    def _redirect(self, target: str, *, max_age: int) -> RedirectResponse:
+    def _redirect(
+        self, target: str, *, max_age: int, retry: bool = False
+    ) -> RedirectResponse:
         code_verifier = secrets.token_urlsafe(32)
         code_challenge = (
             base64.urlsafe_b64encode(hashlib.sha256(code_verifier.encode()).digest())
@@ -103,6 +109,9 @@ class Oauth:
             .rstrip("=")
         )
         state = f"{secrets.token_urlsafe(16)}.{target}"
+
+        if retry:
+            state = f"retry-{state}"
 
         auth_url = f"{self._keycloak_url}/auth?" + urlencode(
             {
@@ -113,15 +122,18 @@ class Oauth:
                 "code_challenge": code_challenge,
                 "code_challenge_method": "S256",
                 "state": state,
+                **({"prompt": "login"} if retry else {}),
             }
         )
 
         response = RedirectResponse(url=auth_url, headers=AUTH_REDIRECT_HEADERS)
+        key = self._verifier_key(state)
+        host_only = key.startswith("__Host-")
         response.set_cookie(
-            self._verifier_key(state),
+            key,
             code_verifier,
-            domain=self._cookie_domain,
-            path="/auth",
+            domain=None if host_only else self._cookie_domain,
+            path="/" if host_only else "/auth",
             max_age=max_age,
             secure=True,
             httponly=True,
@@ -155,7 +167,13 @@ class Oauth:
             raise OauthError("missing_code")
         code_verifier = request.cookies.get(self._verifier_key(state))
         if not code_verifier:
-            raise OauthError("missing_verifier")
+            # Only a first attempt can restart. Never exchange the unverified code.
+            first = re.fullmatch(
+                r"[A-Za-z0-9_-]{22}\.static\.([A-Za-z0-9_-]{43})", state
+            )
+            raise OauthError(
+                "missing_verifier", retry_login=first[1] if first else None
+            )
         destination = self._target(state)
 
         data = {
@@ -178,8 +196,13 @@ class Oauth:
         self._set_cookie(response, key=self._cookie_token, value=access_token)
 
     def _delete_verifier(self, response: Response, key: str) -> None:
+        host_only = key.startswith("__Host-")
         response.delete_cookie(
-            key, domain=self._cookie_domain, path="/auth", secure=True, httponly=True
+            key,
+            domain=None if host_only else self._cookie_domain,
+            path="/" if host_only else "/auth",
+            secure=True,
+            httponly=True,
         )
 
     def clear_verifier(self, request: Request, response: Response) -> None:
@@ -189,7 +212,9 @@ class Oauth:
 
     def logout(self, request: Request, response: Response) -> None:
         for key in request.cookies:
-            if re.fullmatch(rf"{self._cookie_code_verifier}-[0-9a-f]{{32}}", key):
+            if re.fullmatch(
+                rf"(?:__Host-)?{self._cookie_code_verifier}-[0-9a-f]{{32}}", key
+            ):
                 self._delete_verifier(response, key)
         for cookie in (self._cookie_token, self._cookie_code_verifier):
             response.delete_cookie(

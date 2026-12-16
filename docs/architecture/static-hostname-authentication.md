@@ -82,10 +82,16 @@ port is omitted. Non-default ports remain part of App URLs and session bindings.
 Noncanonical browser origins redirect to the canonical origin before any nonce
 cookie is set, preserving the request path and query. This keeps host-only cookies
 on the same origin used by the handoff callback.
-Each sign-in has a separate PKCE verifier cookie and a separate host-only nonce cookie.
+Only unauthenticated GET navigations start sign-in. Launchpad assumes navigation when the browser omits `Sec-Fetch-Mode`.
+Other unauthenticated requests receive HTTP 401 without a redirect or login cookie.
+
+Each static hostname sign-in has a separate host-only PKCE verifier cookie and a separate host-only nonce cookie.
 The verifier cookie name includes a digest of the random OAuth state and its destination.
 The callback removes only the matching verifier. Static hostname verifiers expire after five minutes.
-Direct sign-ins allow 30 minutes to match the Keycloak login window.
+If the verifier is missing, Launchpad discards the code and checks the pending login and App binding again.
+For a valid pending login, Launchpad requests fresh authentication with a new verifier and state.
+Each redirect chain permits one retry. Reloading the original callback can start another chain until the login expires or succeeds.
+A second missing verifier ends that attempt. Direct sign-ins allow 30 minutes to match the Keycloak login window.
 The callback uses the token from its own exchange to issue the grant before it sets the shared cluster cookie.
 The handoff uses the `attempt` parameter to select the nonce cookie for that login.
 The API sets a host-only logout cookie for each issued grant. It expires with the access token.

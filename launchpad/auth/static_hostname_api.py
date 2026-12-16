@@ -152,6 +152,15 @@ def _token_expires_at(token: Mapping[str, Any]) -> datetime:
     return expires_at
 
 
+async def validate_static_login(
+    login: str,
+    app_service: AppService,
+    static_hostname_auth: StaticHostnameAuthService,
+) -> None:
+    pending_login = await static_hostname_auth.read_login(login)
+    await _resolve_pending_login_app(app_service, pending_login)
+
+
 @static_hostname_router.get("/static-hostname/start")
 async def start_static_hostname_login(
     login: str,
@@ -160,8 +169,7 @@ async def start_static_hostname_login(
     oauth: DepOauth,
 ) -> Response:
     try:
-        pending_login = await static_hostname_auth.read_login(login)
-        await _resolve_pending_login_app(app_service, pending_login)
+        await validate_static_login(login, app_service, static_hostname_auth)
     except HTTPException as error:
         login_failed("start", "login_denied", status=error.status_code)
         raise

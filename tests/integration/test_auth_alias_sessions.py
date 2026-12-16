@@ -265,11 +265,28 @@ async def test_cross_domain_login_cookie_flow_and_logout(
         second = browser.get(f"https://{alias}/")
         starts = [browser.get(login.headers["location"]) for login in (first, second)]
         handoffs = []
-        for start in reversed(starts):
+        for index, start in enumerate(reversed(starts)):
             assert "Max-Age=300" in start.headers["set-cookie"]
             assert service.nonce_cookie not in start.request.headers.get("cookie", "")
             params = parse_qs(urlsplit(start.headers["location"]).query)
             assert params["redirect_uri"] == [f"https://{central}/auth/callback"]
+            if index == 0 and not other_account:
+                # Simulate a lost verifier while the other sign-in is pending.
+                verifier = next(iter(start.cookies.jar))
+                assert verifier.name.startswith("__Host-")
+                assert verifier.domain_specified is False and verifier.path == "/"
+                browser.cookies.jar.clear(verifier.domain, verifier.path, verifier.name)
+                original = params
+                retry = browser.get(
+                    f"https://{central}/auth/callback",
+                    params={"code": "discard", "state": original["state"][0]},
+                )
+                assert retry.status_code == 307
+                params = parse_qs(urlsplit(retry.headers["location"]).query)
+                assert params["prompt"] == ["login"]
+                assert params["state"] != original["state"]
+                assert params["code_challenge"] != original["code_challenge"]
+                assert "discard" not in retry.headers["location"]
             callback = browser.get(
                 f"https://{central}/auth/callback?"
                 + urlencode({"code": "code", "state": params["state"][0]})
