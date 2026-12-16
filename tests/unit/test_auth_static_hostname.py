@@ -46,6 +46,7 @@ def app_service() -> MagicMock:
 def static_hostname_auth() -> MagicMock:
     service = MagicMock(spec=StaticHostnameAuthService)
     service.nonce_cookie = "__Host-launchpad-test-nonce"
+    service.logout_cookie_prefix = "__Host-launchpad-test-logout-"
     service.session_cookie = "__Host-launchpad-test-session"
     service.callback_path = "/_apolo/launchpad/test/handoff"
     service.begin = AsyncMock(return_value=("login", "nonce"))
@@ -60,7 +61,9 @@ def oauth() -> MagicMock:
     oauth = MagicMock(spec=Oauth)
     oauth.covers_hostname.return_value = False
     oauth.auth_base_url = "https://launchpad.apps.imdc.org.apolo.us/auth"
-    oauth.redirect.return_value = RedirectResponse("https://keycloak.example/auth")
+    oauth.redirect_static.return_value = RedirectResponse(
+        "https://keycloak.example/auth"
+    )
     return oauth
 
 
@@ -78,14 +81,14 @@ async def test_alias_login_starts_on_launchpad_origin_with_host_only_nonce(
         == f"{oauth.auth_base_url}/static-hostname/start?login=login"
     )
     cookie = response.headers["set-cookie"]
-    assert "__Host-launchpad-test-nonce=nonce" in cookie
+    assert cookie.startswith("__Host-launchpad-test-nonce-") and "=nonce;" in cookie
     assert "Domain=" not in cookie
     assert all(
         value in cookie for value in ["Secure", "HttpOnly", "Path=/", "SameSite=lax"]
     )
     assert response.headers["cache-control"] == "no-store"
     assert response.headers["referrer-policy"] == "no-referrer"
-    oauth.redirect.assert_not_called()
+    oauth.redirect_static.assert_not_called()
     app_service.resolve_app_for_authorization.assert_awaited_once_with(
         "silverfin-dev.apps.apolo.us",
     )
@@ -98,9 +101,9 @@ async def test_alias_handoff_sets_opaque_host_only_session(
     oauth: MagicMock,
 ) -> None:
     mock_request.headers[HEADER_X_FORWARDED_URI] = (
-        static_hostname_auth.callback_path + "?grant=grant"
+        static_hostname_auth.callback_path + "?grant=grant&attempt=" + "a" * 32
     )
-    mock_request.cookies[static_hostname_auth.nonce_cookie] = "nonce"
+    mock_request.cookies[static_hostname_auth.nonce_cookie + "-" + "a" * 32] = "nonce"
     response = await view_post_authorize(
         mock_request, app_service, oauth, static_hostname_auth
     )
@@ -114,7 +117,32 @@ async def test_alias_handoff_sets_opaque_host_only_session(
         "nonce",
         "silverfin-dev.apps.apolo.us",
         app_service.resolve_app_for_authorization.return_value.app_id,
+        current_session=None,
     )
+
+
+@pytest.mark.parametrize("attempt", ["", "&attempt=bad", "&attempt=" + "a" * 32])
+async def test_handoff_requires_matching_nonce(
+    mock_request: MagicMock,
+    app_service: MagicMock,
+    static_hostname_auth: MagicMock,
+    oauth: MagicMock,
+    attempt: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    mock_request.headers[HEADER_X_FORWARDED_URI] = (
+        static_hostname_auth.callback_path + "?grant=private-grant" + attempt
+    )
+    mock_request.cookies[static_hostname_auth.nonce_cookie + "-" + "b" * 32] = (
+        "private-nonce"
+    )
+    with pytest.raises(Forbidden):
+        await view_post_authorize(
+            mock_request, app_service, oauth, static_hostname_auth
+        )
+    static_hostname_auth.redeem.assert_not_awaited()
+    assert "login_failed stage=handoff" in caplog.text
+    assert "private-" not in caplog.text
 
 
 @pytest.mark.parametrize("error", [None, AppsApiError()])
@@ -180,9 +208,7 @@ async def test_start_static_hostname_login_uses_registered_oauth_callback(
         "login", app_service, static_hostname_auth, oauth
     )
     assert response.headers["location"] == "https://keycloak.example/auth"
-    oauth.redirect.assert_called_once_with(
-        original_redirect_uri=f"{oauth.auth_base_url}/static-hostname/finish?login=login",
-    )
+    oauth.redirect_static.assert_called_once_with("login")
 
 
 @pytest.mark.parametrize("moved", [False, True])
@@ -190,7 +216,6 @@ async def test_finish_static_hostname_login_checks_permission_and_binding(
     mock_request: MagicMock,
     app_service: MagicMock,
     static_hostname_auth: MagicMock,
-    oauth: MagicMock,
     moved: bool,
 ) -> None:
     installed = app_service.resolve_app_for_authorization.return_value
@@ -202,10 +227,6 @@ async def test_finish_static_hostname_login_checks_permission_and_binding(
     )
     expiry = (datetime.now(UTC) + timedelta(hours=1)).timestamp()
     with (
-        patch(
-            "launchpad.auth.static_hostname_api.get_raw_token_from_request",
-            return_value="server-token",
-        ) as extract_token,
         patch(
             "launchpad.auth.static_hostname_api.token_from_string",
             new=AsyncMock(
@@ -219,20 +240,22 @@ async def test_finish_static_hostname_login_checks_permission_and_binding(
         if moved:
             with pytest.raises(Forbidden):
                 await finish_static_hostname_login(
-                    mock_request, "login", app_service, static_hostname_auth, oauth
+                    mock_request,
+                    "login",
+                    app_service,
+                    static_hostname_auth,
+                    "server-token",
                 )
             static_hostname_auth.issue.assert_not_awaited()
         else:
             response = await finish_static_hostname_login(
-                mock_request, "login", app_service, static_hostname_auth, oauth
+                mock_request, "login", app_service, static_hostname_auth, "server-token"
             )
-            extract_token.assert_called_once_with(mock_request, oauth)
             decode_token.assert_awaited_once_with(
                 mock_request.app.http, mock_request.app.config.keycloak, "server-token"
             )
-            assert (
-                response.headers["location"]
-                == "https://silverfin-dev.apps.apolo.us/_apolo/launchpad/test/handoff?grant=grant"
+            assert response.headers["location"].startswith(
+                "https://silverfin-dev.apps.apolo.us/_apolo/launchpad/test/handoff?grant=grant&attempt="
             )
             assert "server-token" not in response.headers["location"]
             static_hostname_auth.issue.assert_awaited_once_with(
@@ -266,7 +289,7 @@ async def test_static_host_lookup_failure_returns_unavailable(
             )
         else:
             await finish_static_hostname_login(
-                mock_request, "login", app_service, static_hostname_auth, oauth
+                mock_request, "login", app_service, static_hostname_auth, "server-token"
             )
     assert caught.value.status_code == 503
     static_hostname_auth.issue.assert_not_awaited()
@@ -287,7 +310,6 @@ async def test_finish_static_hostname_login_rejects_invalid_expiry(
     mock_request: MagicMock,
     app_service: MagicMock,
     static_hostname_auth: MagicMock,
-    oauth: MagicMock,
     expiry: object,
 ) -> None:
     installed = app_service.resolve_app_for_authorization.return_value
@@ -298,17 +320,13 @@ async def test_finish_static_hostname_login_rejects_invalid_expiry(
     )
     with (
         patch(
-            "launchpad.auth.static_hostname_api.get_raw_token_from_request",
-            return_value="server-token",
-        ),
-        patch(
             "launchpad.auth.static_hostname_api.token_from_string",
             new=AsyncMock(return_value={"email": "owner@example.test", "exp": expiry}),
         ),
         pytest.raises(Forbidden),
     ):
         await finish_static_hostname_login(
-            mock_request, "login", app_service, static_hostname_auth, oauth
+            mock_request, "login", app_service, static_hostname_auth, "server-token"
         )
     static_hostname_auth.issue.assert_not_awaited()
 

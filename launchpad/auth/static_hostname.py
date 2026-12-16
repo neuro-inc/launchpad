@@ -31,6 +31,7 @@ class StaticHostnameAuthService:
         self._launchpad_id = launchpad_id
         self.nonce_cookie = f"__Host-launchpad-{launchpad_id.hex}-nonce"
         self.session_cookie = f"__Host-launchpad-{launchpad_id.hex}-session"
+        self.logout_cookie_prefix = f"__Host-launchpad-{launchpad_id.hex}-logout-"
         self.callback_path = f"/_apolo/launchpad/{launchpad_id.hex}/handoff"
 
     async def begin(self, hostname: str, app_id: UUID) -> tuple[str, str]:
@@ -92,11 +93,19 @@ class StaticHostnameAuthService:
             raise Forbidden()
         return grant
 
-    async def redeem(self, grant: str, nonce: str, hostname: str, app_id: UUID) -> str:
+    async def redeem(
+        self,
+        grant: str,
+        nonce: str,
+        hostname: str,
+        app_id: UUID,
+        *,
+        current_session: str | None = None,
+    ) -> str:
         hostname = canonical_authority(hostname)
         session = secrets.token_urlsafe(32)
         async with self._db() as db, db.begin():
-            record_id = await db.scalar(
+            user_id = await db.scalar(
                 update(AliasSession)
                 .where(
                     AliasSession.launchpad_id == self._launchpad_id,
@@ -111,10 +120,22 @@ class StaticHostnameAuthService:
                     session_digest=_digest(session),
                     expires_at=AliasSession.token_expires_at,
                 )
-                .returning(AliasSession.id)
+                .returning(AliasSession.user_id)
             )
-        if record_id is None:
-            raise Forbidden()
+            if user_id is None:
+                raise Forbidden()
+            if current_session:
+                current_user = await db.scalar(
+                    select(AliasSession.user_id).where(
+                        AliasSession.launchpad_id == self._launchpad_id,
+                        AliasSession.session_digest == _digest(current_session),
+                        AliasSession.hostname == hostname,
+                        AliasSession.app_id == app_id,
+                        AliasSession.expires_at > datetime.now(UTC),
+                    )
+                )
+                if current_user is not None and current_user != user_id:
+                    raise Forbidden("Sign out before switching accounts.")
         return session
 
     async def get_token(self, session: str, hostname: str, app_id: UUID) -> str | None:
@@ -129,6 +150,16 @@ class StaticHostnameAuthService:
                     AliasSession.hostname == hostname,
                     AliasSession.app_id == app_id,
                     AliasSession.expires_at > datetime.now(UTC),
+                )
+            )
+
+    async def revoke_logins(self, logins: list[str]) -> None:
+        async with self._db() as db, db.begin():
+            await db.execute(
+                delete(AliasSession).where(
+                    AliasSession.launchpad_id == self._launchpad_id,
+                    AliasSession.login_digest.in_([_digest(login) for login in logins]),
+                    AliasSession.access_token.is_not(None),
                 )
             )
 

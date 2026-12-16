@@ -1,9 +1,12 @@
+import hashlib
+import logging
+import re
 from datetime import UTC, datetime
 from typing import Any, Mapping
 from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import UUID
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Request
 from starlette.responses import RedirectResponse, Response
 
 from launchpad.apps.models import InstalledApp
@@ -11,10 +14,10 @@ from launchpad.apps.service import AppService, DepAppService
 from launchpad.auth import AUTH_REDIRECT_HEADERS, HEADER_X_FORWARDED_URI
 from launchpad.auth.dependencies import (
     authorize_app_email,
-    get_raw_token_from_request,
     resolve_app_for_authorization,
     token_from_string,
 )
+from launchpad.auth.login_monitor import login_failed
 from launchpad.auth.models import AliasSession
 from launchpad.auth.oauth import DepOauth, Oauth
 from launchpad.auth.static_hostname import (
@@ -22,14 +25,22 @@ from launchpad.auth.static_hostname import (
     DepStaticHostnameAuth,
     StaticHostnameAuthService,
 )
-from launchpad.errors import Forbidden, Unauthorized
+from launchpad.errors import Forbidden
 
 
+logger = logging.getLogger(__name__)
 static_hostname_router = APIRouter()
 
 
+def _attempt_id(login: str) -> str:
+    return hashlib.sha256(login.encode()).hexdigest()[:32]
+
+
 def _redirect_with_static_hostname_session(
-    app_url: str, session: str, static_hostname_auth: StaticHostnameAuthService
+    app_url: str,
+    session: str,
+    static_hostname_auth: StaticHostnameAuthService,
+    nonce_cookie: str,
 ) -> RedirectResponse:
     response = RedirectResponse(f"{app_url}/", headers=AUTH_REDIRECT_HEADERS)
     response.set_cookie(
@@ -41,7 +52,7 @@ def _redirect_with_static_hostname_session(
         path="/",
     )
     response.delete_cookie(
-        static_hostname_auth.nonce_cookie,
+        nonce_cookie,
         secure=True,
         httponly=True,
         samesite="lax",
@@ -62,7 +73,7 @@ async def begin_static_hostname_login(
         headers=AUTH_REDIRECT_HEADERS,
     )
     response.set_cookie(
-        static_hostname_auth.nonce_cookie,
+        f"{static_hostname_auth.nonce_cookie}-{_attempt_id(login)}",
         nonce,
         max_age=LOGIN_TTL_SECONDS,
         secure=True,
@@ -86,13 +97,34 @@ async def handle_static_hostname_handoff(
     forwarded_uri = urlsplit(request.headers.get(HEADER_X_FORWARDED_URI, ""))
     if forwarded_uri.path != static_hostname_auth.callback_path:
         return None
-    grants = parse_qs(forwarded_uri.query).get("grant", [])
-    nonce = request.cookies.get(static_hostname_auth.nonce_cookie)
-    if len(grants) != 1 or not nonce:
+    params = parse_qs(forwarded_uri.query, keep_blank_values=True)
+    grants = params.get("grant", [])
+    attempts = params.get("attempt", [])
+    if len(grants) != 1 or not grants[0]:
+        login_failed("handoff", "invalid_grant")
         raise Forbidden()
-    session = await static_hostname_auth.redeem(grants[0], nonce, hostname, app_id)
+    if len(attempts) != 1 or not re.fullmatch("[0-9a-f]{32}", attempts[0]):
+        login_failed("handoff", "invalid_attempt")
+        raise Forbidden()
+    nonce_cookie = f"{static_hostname_auth.nonce_cookie}-{attempts[0]}"
+    nonce = request.cookies.get(nonce_cookie)
+    if not nonce:
+        login_failed("handoff", "missing_nonce")
+        raise Forbidden()
+    try:
+        session = await static_hostname_auth.redeem(
+            grants[0],
+            nonce,
+            hostname,
+            app_id,
+            current_session=request.cookies.get(static_hostname_auth.session_cookie),
+        )
+    except Forbidden:
+        login_failed("handoff", "redemption_denied")
+        raise
+    logger.info("login_succeeded stage=handoff")
     return _redirect_with_static_hostname_session(
-        f"https://{hostname}", session, static_hostname_auth
+        f"https://{hostname}", session, static_hostname_auth, nonce_cookie
     )
 
 
@@ -127,35 +159,44 @@ async def start_static_hostname_login(
     static_hostname_auth: DepStaticHostnameAuth,
     oauth: DepOauth,
 ) -> Response:
-    pending_login = await static_hostname_auth.read_login(login)
-    await _resolve_pending_login_app(app_service, pending_login)
-    response = oauth.redirect(
-        original_redirect_uri=f"{oauth.auth_base_url}/static-hostname/finish?{urlencode({'login': login})}"
-    )
-    response.headers.update(AUTH_REDIRECT_HEADERS)
-    return response
+    try:
+        pending_login = await static_hostname_auth.read_login(login)
+        await _resolve_pending_login_app(app_service, pending_login)
+    except HTTPException as error:
+        login_failed("start", "login_denied", status=error.status_code)
+        raise
+    return oauth.redirect_static(login)
 
 
-@static_hostname_router.get("/static-hostname/finish")
 async def finish_static_hostname_login(
     request: Request,
     login: str,
-    app_service: DepAppService,
-    static_hostname_auth: DepStaticHostnameAuth,
-    oauth: DepOauth,
-) -> Response:
+    app_service: AppService,
+    static_hostname_auth: StaticHostnameAuthService,
+    token: str,
+) -> RedirectResponse:
+    # Use this exchange's token before another callback can replace the session cookie.
     pending_login = await static_hostname_auth.read_login(login)
     installed_app = await _resolve_pending_login_app(app_service, pending_login)
-    token = get_raw_token_from_request(request, oauth)
-    if token is None:
-        raise Unauthorized()
     decoded = await token_from_string(
         request.app.http, request.app.config.keycloak, token
     )
     email = authorize_app_email(installed_app, decoded)
     expires_at = _token_expires_at(decoded)
     grant = await static_hostname_auth.issue(login, token, expires_at, email)
-    return RedirectResponse(
-        f"https://{pending_login.hostname}{static_hostname_auth.callback_path}?{urlencode({'grant': grant})}",
+    query = urlencode({"grant": grant, "attempt": _attempt_id(login)})
+    response = RedirectResponse(
+        f"https://{pending_login.hostname}{static_hostname_auth.callback_path}?{query}",
         headers=AUTH_REDIRECT_HEADERS,
     )
+    # Logout must revoke this browser's grant even if another callback replaces the cluster token.
+    response.set_cookie(
+        static_hostname_auth.logout_cookie_prefix + _attempt_id(login),
+        login,
+        expires=expires_at,
+        secure=True,
+        httponly=True,
+        samesite="lax",
+        path="/",
+    )
+    return response

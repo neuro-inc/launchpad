@@ -1,4 +1,7 @@
+import base64
+import hashlib
 import uuid
+from http.cookies import SimpleCookie
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -7,11 +10,12 @@ from starlette.requests import Request
 from starlette.responses import RedirectResponse
 from yarl import URL
 
+from launchpad.auth.api import get_callback
 from launchpad.auth.dependencies import auth_required
 from launchpad.auth.models import User
-from launchpad.auth.oauth import Oauth, OauthError
+from launchpad.auth.oauth import Oauth, OauthError, StaticLogin
 from launchpad.config import KeycloakConfig
-from launchpad.errors import Unauthorized
+from launchpad.errors import Forbidden, Unauthorized
 
 
 @pytest.fixture
@@ -139,29 +143,138 @@ async def test_oauth_redirect(oauth_instance: Oauth, mock_request: MagicMock) ->
     assert "state" in redirect_url.query
 
     # Verify cookie
-    assert oauth_instance._cookie_code_verifier in response.headers["set-cookie"]
+    cookie = response.headers["set-cookie"]
+    assert oauth_instance._cookie_code_verifier in cookie
+    assert "Max-Age=1800" in cookie and "Path=/auth" in cookie
+    assert "Secure" in cookie and "HttpOnly" in cookie
 
 
-async def test_oauth_callback_missing_params(
-    oauth_instance: Oauth, mock_request: MagicMock
+@pytest.mark.parametrize("order", [(0, 1), (1, 0)])
+async def test_overlapping_signins(
+    oauth_instance: Oauth, mock_request: MagicMock, order: tuple[int, int]
 ) -> None:
-    # Test missing code
-    mock_request.query_params = {"state": "mock-state"}
-    mock_request.cookies = {oauth_instance._cookie_code_verifier: "mock-code-verifier"}
-    with pytest.raises(OauthError, match="missing required params"):
-        await oauth_instance.callback(mock_request)
+    target = "https://app.mock-cookie.com"
+    starts = [oauth_instance.redirect(target) for _ in range(2)]
+    queries = [URL(start.headers["location"]).query for start in starts]
+    cookies = SimpleCookie()
+    for start in starts:
+        cookies.load(start.headers["set-cookie"])
+    assert len(cookies) == 2
+    assert queries[0]["state"] != queries[1]["state"]
+    for index in order:
+        query = queries[index]
+        mock_request.cookies = {key: value.value for key, value in cookies.items()}
+        mock_request.query_params = {"code": "test-code", "state": query["state"]}
+        with patch.object(
+            oauth_instance, "_fetch_token", new=AsyncMock(return_value="token")
+        ) as fetch:
+            response = await get_callback(
+                mock_request, oauth_instance, MagicMock(), MagicMock()
+            )
+        assert fetch.await_args is not None
+        verifier = fetch.await_args.args[0]["code_verifier"]
+        digest = hashlib.sha256(verifier.encode()).digest()
+        assert (
+            base64.urlsafe_b64encode(digest).decode().rstrip("=")
+            == query["code_challenge"]
+        )
+        assert response.headers["location"] == target
+        for header in response.headers.getlist("set-cookie"):
+            if "Max-Age=0" in header:
+                del cookies[header.split("=", 1)[0]]
+    assert not cookies
 
-    # Test missing state
-    mock_request.query_params = {"code": "mock-code"}
-    mock_request.cookies = {oauth_instance._cookie_code_verifier: "mock-code-verifier"}
-    with pytest.raises(OauthError, match="missing required params"):
-        await oauth_instance.callback(mock_request)
 
-    # Test missing code_verifier cookie
-    mock_request.query_params = {"code": "mock-code", "state": "mock-state"}
-    mock_request.cookies = {}
-    with pytest.raises(OauthError, match="missing required params"):
+@pytest.mark.parametrize(
+    "params,reason",
+    [
+        ({"code": "private-code"}, "missing_state"),
+        ({"state": "private-state"}, "missing_code"),
+        ({"state": "private-state", "code": "private-code"}, "missing_verifier"),
+        ({"error": "private-provider-message"}, "provider_error"),
+    ],
+)
+async def test_oauth_callback_failure(
+    oauth_instance: Oauth,
+    mock_request: MagicMock,
+    params: dict[str, str],
+    reason: str,
+    caplog: pytest.LogCaptureFixture,
+    mock_http_session: AsyncMock,
+) -> None:
+    mock_request.method = "GET"
+    mock_request.query_params = params
+    mock_request.cookies = {"unrelated": "private-cookie"}
+    response = await get_callback(
+        mock_request, oauth_instance, MagicMock(), MagicMock()
+    )
+    assert response.status_code == 403
+    assert response.headers["cache-control"] == "no-store"
+    assert b"Sign-in failed" in bytes(response.body)
+    assert f"login_failed stage=callback reason={reason}" in caplog.text
+    assert "private-" not in caplog.text
+    assert b"private-" not in bytes(response.body)
+    mock_http_session.post.assert_not_called()
+
+
+async def test_browser_token_rejection(
+    oauth_instance: Oauth,
+    mock_request: MagicMock,
+    mock_http_session: AsyncMock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    start = oauth_instance.redirect("https://app.mock-cookie.com")
+    state = URL(start.headers["location"]).query["state"]
+    cookies = SimpleCookie(start.headers["set-cookie"])
+    mock_request.method = "GET"
+    mock_request.app.config.apolo.web_app_domain = "launchpad.mock-cookie.com"
+    mock_request.headers = {"accept": "text/html"}
+    mock_request.cookies = {key: value.value for key, value in cookies.items()}
+    mock_request.query_params = {"state": state, "code": "private-code"}
+    upstream = MagicMock()
+    upstream.raise_for_status.side_effect = ClientResponseError(
+        request_info=MagicMock(), history=(), status=400, message="private-message"
+    )
+    mock_http_session.post.return_value.__aenter__.return_value = upstream
+    response = await get_callback(
+        mock_request, oauth_instance, MagicMock(), MagicMock()
+    )
+    assert response.status_code == 403
+    assert b"https://launchpad.mock-cookie.com/" in bytes(response.body)
+    assert "Max-Age=0" in response.headers["set-cookie"]
+    assert "reason=token_rejected upstream_status=400" in caplog.text
+    for secret in [state, "private-", *mock_request.cookies.values()]:
+        assert secret not in caplog.text
+        assert secret.encode() not in bytes(response.body)
+
+
+async def test_expired_login_does_not_set_token(
+    mock_request: MagicMock, caplog: pytest.LogCaptureFixture
+) -> None:
+    oauth = MagicMock(spec=Oauth)
+    oauth.callback.return_value = (StaticLogin("private-login"), "private-token")
+    service = MagicMock()
+    service.read_login = AsyncMock(side_effect=Forbidden())
+    response = await get_callback(mock_request, oauth, MagicMock(), service)
+    assert response.status_code == 403
+    oauth.set_auth_cookie.assert_not_called()
+    assert "login_failed stage=finish reason=login_denied" in caplog.text
+    assert "private-" not in caplog.text
+
+
+async def test_changed_return_url_cannot_reuse_verifier(
+    oauth_instance: Oauth,
+    mock_request: MagicMock,
+    mock_http_session: AsyncMock,
+) -> None:
+    start = oauth_instance.redirect("https://app.mock-cookie.com")
+    state = URL(start.headers["location"]).query["state"]
+    cookies = SimpleCookie(start.headers["set-cookie"])
+    mock_request.cookies = {key: value.value for key, value in cookies.items()}
+    mock_request.query_params = {"code": "test-code", "state": state + "other"}
+    with pytest.raises(OauthError, match="missing_verifier"):
         await oauth_instance.callback(mock_request)
+    mock_http_session.post.assert_not_called()
 
 
 async def test_oauth_fetch_token_client_error(

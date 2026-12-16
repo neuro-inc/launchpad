@@ -19,3 +19,24 @@ After deploying, verify browser login, logout, and a hostname move through the
 actual Traefik and Keycloak installation.
 
 For the authentication flow and session rules, see the [architecture guide](../architecture/static-hostname-authentication.md).
+
+## Monitor sign-in failures
+
+During an upgrade or rollback, sign-ins that span two versions can fail because cookie names and handoff parameters changed.
+Start a fresh sign-in from the application after the rollout completes.
+
+Search Launchpad API logs for `login_failed`. Group events by `stage` and `reason` across replicas.
+
+- For `missing_code`, `missing_state`, or `provider_error`, check the Keycloak redirect at the event time.
+- For `missing_verifier` or `missing_nonce`, check cookie delivery, elapsed time, and browser policy.
+- For `token_rejected`, compare `upstream_status` with Keycloak events. For `token_unavailable` or `tls_error`, check Keycloak connectivity.
+- For `login_denied`, check pending login expiry, hostname binding, token validation, and permissions.
+- For `legacy_redirect`, check whether all replicas run the same version.
+- For `redemption_denied`, check grant expiry, replay, and hostname changes.
+
+Compare `login_succeeded stage=callback` with `login_succeeded stage=handoff` for static hostname tests.
+Cluster-domain sign-ins do not use the handoff.
+Each API process emits an ERROR event named `login_failure_spike` after five failures within five minutes.
+The process then resets its count. A restart also resets the count.
+Route this event to the deployment's alert channel. For multiple replicas, also count `login_failed` across processes.
+Never collect callback query values, cookies, or tokens in incident reports.
