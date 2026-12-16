@@ -30,19 +30,19 @@ npm run start:build        # Start production server
 
 The application uses a custom authentication system built on NextAuth with Keycloak:
 
-1. **Dynamic Configuration**: Authentication config is fetched at runtime from the backend API (`/config` endpoint) rather than being hardcoded. This is cached in `src/features/auth.feature.ts:10`.
+1. **Dynamic Configuration**: Authentication config is fetched at runtime from the backend API (`/config` endpoint) rather than being hardcoded. `getRawConfig()` in `src/features/auth.feature.ts` caches it.
 
-2. **Token Management**: JWT tokens are automatically refreshed before expiration via `refreshAccessToken()` in `src/features/auth.feature.ts:63`.
+2. **Token Management**: JWT tokens are refreshed on the first JWT callback after the access token expires, via `refreshAccessToken()` in `src/features/auth.feature.ts`.
 
-3. **Middleware Protection**: All routes except `/auth` require authentication (see `src/proxy.ts:1`). Unauthenticated users are redirected to `/auth`, authenticated users accessing `/auth` are redirected to `/apps`.
+3. **Middleware Protection**: All routes except `/auth` and `/logout` require authentication, and `/admin` also requires the `admin` role (see `proxy()` in `src/proxy.ts`). Unauthenticated users are redirected to `/auth`, authenticated users accessing `/auth` are redirected to `/apps`.
 
 4. **Multi-Environment URLs**: The app dynamically determines its URLs at runtime:
-   - In localhost development: API calls are proxied to `https://launchpad.apps.dev.apolo.us`
-   - In production: API hostname is derived by prefixing `-api` to the web hostname (see `src/utils/helpers/getSiteUrl.ts:33`)
+   - In local development: the API URL is derived from `NEXT_PUBLIC_SITE_URL`, which must be a real Launchpad app URL
+   - In production: API hostname is derived by appending `-api` to the first label of the web hostname (see `deriveServerApiUrl()` in `src/utils/helpers/serverApiUrl.ts`)
 
 ### API Request Pattern
 
-All API requests use the unified `request()` function in `src/utils/helpers/request.ts:65`, which:
+App data requests use the unified `request()` function in `src/utils/helpers/request.ts`. The auth cookie sync, the logout page, and `/config` calls use `fetch` or `fetchWithRetry` directly. `request()`:
 - Automatically detects client vs server context
 - Injects the appropriate authentication token
 - Handles errors consistently
@@ -50,7 +50,7 @@ All API requests use the unified `request()` function in `src/utils/helpers/requ
 
 ### Data Flow Architecture
 
-1. **Server Components**: Pages like `src/app/apps/AppsPage.tsx:8` fetch data directly using `request()` at build/render time
+1. **Server and Client Components**: Server Components such as `src/app/apps/AppsPage.tsx` load config through `getConfig()` in `src/actions/server.actions.ts`. Client Components such as `src/app/apps/AppsListClient.tsx` fetch API data with `request()`
 2. **Formatting Layer**: API responses (typically snake_case) are converted to camelCase via `formatToCamelCase()` before being passed to components
 3. **Type Safety**: All API responses and data structures have TypeScript types in `src/types/`
 
@@ -59,6 +59,7 @@ All API requests use the unified `request()` function in `src/utils/helpers/requ
 - `src/components/Shared/`: Reusable UI primitives (Button, Modal, Table, Fields, etc.)
 - `src/components/Ui/`: Application-specific composed components (Layout, LogoutButton, etc.)
 - `src/components/Apps/`: App-specific components for the applications listing
+- `src/components/Admin/`: Components for the admin pages
 - `src/components/Modals/`: Modal dialogs
 - `src/components/Theme/`: Theming components (logo, container)
 
@@ -66,7 +67,7 @@ All API requests use the unified `request()` function in `src/utils/helpers/requ
 
 The project uses Tailwind CSS with extensive custom configuration:
 
-- **Custom Typography Scale**: Uses semantic font sizes (h0-h7, headline, body, footnote, caption, button) defined in `tailwind.config.ts:4`
+- **Custom Typography Scale**: Uses semantic font sizes (h0-h7, headline, body, footnote, caption, button) defined in the `fontSize` object in `tailwind.config.ts`
 - **Color System**: Custom palette with neural grays, system colors (error/warning/success), and brand colors (primary/secondary/rebecca)
 - **Responsive Breakpoints**: Custom breakpoints (sm: ≤600px, md: 601-1024px, lg: ≥1025px, plus hdp and hd variants)
 - **Utilities**: `clsx` for conditional classes, `tailwind-merge` for class merging, `tailwind-variants` for variant-based styling
@@ -90,22 +91,22 @@ Always use these aliases in imports rather than relative paths.
 ### State Management
 
 - **nuqs**: URL-based state management (see `NuqsAdapter` in root layout)
-- **use-immer**: Immutable state updates using Immer
+- **use-immer**: Installed, currently unused
 - **React 19**: Uses the latest React features
 
 ### Error Monitoring
 
-The application integrates Sentry for error tracking and performance monitoring. Configuration is in `next.config.ts:20` with automatic source map uploads and breadcrumb tracking.
+Sentry is wired only at build time through the `withSentryConfig()` call in `next.config.ts`, which uploads source maps. There is no runtime `Sentry.init`.
 
 ## Important Patterns
 
 ### Environment-Aware URL Resolution
 
-The app needs to work both in local development (proxying to dev.apolo.us) and in production (using hostname-based API discovery). Always use `getSiteUrl()` and `getServerApiUrl()` from `src/utils/helpers/getSiteUrl.ts` rather than hardcoding URLs.
+The app needs to work both in local development (deriving the API URL from `NEXT_PUBLIC_SITE_URL`) and in production (using hostname-based API discovery). Always use `getSiteUrl()` and `getServerApiUrl()` from `src/utils/helpers/getSiteUrl.ts` rather than hardcoding URLs.
 
 ### Server vs Client Components
 
-Next.js 15 App Router defaults to Server Components. Be mindful of:
+The Next.js 16 App Router defaults to Server Components. Be mindful of:
 - Use `'use client'` directive only when needed (hooks, event handlers, browser APIs)
 - Keep data fetching in Server Components when possible
 - Use `request()` which automatically handles server vs client contexts
@@ -127,12 +128,12 @@ These extend library types to match the application's usage patterns.
 2. If the page needs metadata, export `generateMetadata()` function
 3. Create the actual component in a separate file (e.g., `[Route]Page.tsx`)
 4. Add route constant to `src/constants/path.constants.ts`
-5. Update middleware matcher if the route needs special auth handling
+5. Update `proxy()` in `src/proxy.ts` (`isProtected`, `isAdminRoute`) if the route needs special auth handling. Change `config.matcher` only to exclude a path from the proxy
 
 ### Adding a New Component
 
 1. Create component in appropriate directory under `src/components/`
-2. Export from the directory's `index.ts` for cleaner imports
+2. Export from the directory's `index.ts`, when it has one, for cleaner imports
 3. Use path aliases (@components) in imports
 4. Apply Tailwind classes using the custom design system tokens
 5. Consider using `tailwind-variants` for components with multiple visual variants
@@ -146,7 +147,7 @@ These extend library types to match the application's usage patterns.
 
 ### Testing Considerations
 
-Currently, the project doesn't have a test setup configured. When adding tests:
+No `test` script is configured. Existing tests use `node:test`. When adding tests:
 - Consider Jest with React Testing Library for component tests
 - Use `@testing-library/react` for user-centric testing
 - Mock the `request()` utility to avoid live API calls
@@ -154,7 +155,7 @@ Currently, the project doesn't have a test setup configured. When adding tests:
 
 ## Configuration Files
 
-- `.env.example`: Required environment variables (ENVIRONMENT, SENTRY_AUTH_TOKEN, SENTRY_DSN, NEXTAUTH_SECRET)
+- `.env.example`: Environment variable template (NEXT_PUBLIC_ENVIRONMENT, SENTRY_AUTH_TOKEN, SENTRY_DSN, NEXTAUTH_SECRET, KEYCLOAK_CLIENT_SECRET, NEXT_PUBLIC_SITE_URL)
 - `next.config.ts`: Next.js configuration with Sentry integration
 - `tailwind.config.ts`: Extensive Tailwind customization
 - `tsconfig.json`: TypeScript configuration with path aliases
@@ -163,6 +164,6 @@ Currently, the project doesn't have a test setup configured. When adding tests:
 
 - **FontAwesome Pro**: The project uses FontAwesome Pro icons (requires authentication/license)
 - **Radix UI**: Uses Radix primitives for accessible components (Dialog, Popover, Select, Tooltip)
-- **Sentry**: Error monitoring and performance tracking
+- **Sentry**: Build-time source map upload
 - **Next.js 16**: Uses latest App Router patterns
 - **React 19**: Latest React version with improved hooks and server components
