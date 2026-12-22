@@ -24,6 +24,9 @@ The development catalog discovers the `master` template through its Git loader.
 Wait for successful master CI before installing or upgrading that template.
 CI does not request installed App upgrades, although Argo CD can synchronize changes for Apps tracking a branch.
 
+Bot merges using `GITHUB_TOKEN` can skip push CI. Every 15 minutes, a scheduled check dispatches CI
+on `master` if its tip has no push or dispatch run. Re-run failed builds manually.
+
 Complete development acceptance against the selected master CI combination before publishing a version.
 If you rebuild that combination, repeat acceptance.
 The tag, CI source commit, and release manifest must identify the same exact commit.

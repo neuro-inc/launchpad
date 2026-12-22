@@ -1,0 +1,33 @@
+name: Check for missing master CI
+
+on:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency: check-master-ci
+
+jobs:
+  check:
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Dispatch CI if the master commit has no build
+        run: |
+          for event in push workflow_dispatch; do
+            count=$(gh run list --workflow ci.yaml --branch master --commit "$GITHUB_SHA" \
+              --event "$event" --limit 1 --json databaseId --jq length)
+            if [ "$count" != 0 ]; then
+              exit 0
+            fi
+          done
+          tip=$(gh api "repos/$GH_REPO/git/ref/heads/master" --jq .object.sha)
+          if [ "$tip" = "$GITHUB_SHA" ]; then
+            gh workflow run ci.yaml --ref master
+          fi
