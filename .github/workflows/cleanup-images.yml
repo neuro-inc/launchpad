@@ -30,7 +30,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 .github/scripts/protected_images.py "$RUNNER_TEMP/launchpad-protected-digests.json"
-      - uses: neuro-inc/reuse/.github/actions/cleanup-ghcr-images@33c50d0aeb9d5ad4e61f0a45ca5762479764b16c
+      - uses: neuro-inc/reuse/.github/actions/cleanup-ghcr-images@a3253c89c4510609473b9cacdf415f81ce96d756
         with:
           protected-digests-file: ${{ runner.temp }}/launchpad-protected-digests.json
           temporary-tag-pattern: 'ci-[0-9a-f]{40}'
